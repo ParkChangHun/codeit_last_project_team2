@@ -82,3 +82,89 @@ async def me(user=Depends(get_current_user)):
 @router.post("/auth/logout")
 async def logout(response: Response):
     return {"ok": True}
+
+# ==== [로컬 회원가입/로그인 추가] ============================================
+from typing import Optional
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, Session
+from passlib.context import CryptContext
+
+from backend.models.user_model import Base as UserBase, LocalUser
+
+# ---- DB 연결 (SQLite 기본) ----
+DB_URL = os.getenv("DB_URL", "sqlite:///./app.db")
+engine = create_engine(
+    DB_URL,
+    connect_args={"check_same_thread": False} if DB_URL.startswith("sqlite") else {}
+)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+UserBase.metadata.create_all(bind=engine)
+
+pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+def _hash_pw(p: str) -> str:
+    return pwd_ctx.hash(p)
+
+def _verify_pw(p: str, h: str) -> bool:
+    return pwd_ctx.verify(p, h)
+
+def _create_access_token(email: str, name: Optional[str] = None):
+    payload = {
+        "sub": email,          # subject = email
+        "email": email,        # ✅ 구글과 동일하게 email 포함
+        "name": name or "",    # ✅ name도 포함
+        "iss": "adgen-api",
+        "iat": int(datetime.now().timestamp()),
+        "exp": int(datetime.now().timestamp()) + 60 * 120,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+# ---- Pydantic Schemas ----
+class SignupIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=6)
+    name: Optional[str] = None
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+# ---- Endpoints ----
+@router.post("/auth/signup", response_model=TokenOut, tags=["Auth"])
+def signup(payload: SignupIn, db: Session = Depends(get_db)):
+    # 이미 존재하는지 확인
+    exists = db.query(LocalUser).filter(LocalUser.email == payload.email).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="이미 가입된 이메일입니다.")
+    user = LocalUser(
+        email=payload.email,
+        password_hash=_hash_pw(payload.password),
+        name=payload.name,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    token = _create_access_token(email=user.email, name=user.name)
+    return {"access_token": token, "token_type": "bearer"}
+
+@router.post("/auth/login", response_model=TokenOut, tags=["Auth"])
+def login(payload: LoginIn, db: Session = Depends(get_db)):
+    user = db.query(LocalUser).filter(LocalUser.email == payload.email).first()
+    if not user or not _verify_pw(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="이메일 또는 비밀번호가 올바르지 않습니다.")
+    token = _create_access_token(email=user.email, name=user.name)
+    return {"access_token": token, "token_type": "bearer"}
+# ========================================================================

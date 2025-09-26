@@ -16,3 +16,4 @@ notebook/
 # data 파일 무시
 data/
 
+app.db

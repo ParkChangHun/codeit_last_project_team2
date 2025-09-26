@@ -1,8 +1,9 @@
 # frontend/Home.py
+import os
 import streamlit as st
 import requests
 
-BACKEND_URL = "http://127.0.0.1:8000"
+BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(page_title="광고 제작 도우미", page_icon="🎯", layout="wide")
 st.title("🎯 소상공인 광고 제작 도우미")
@@ -13,46 +14,45 @@ st.markdown("""
 """)
 
 # -----------------------------
-# 쿼리 파라미터 처리 (로그인 후 리다이렉트 시)
+# 쿼리 파라미터 처리 (Google OAuth 콜백)
 # -----------------------------
-params = st.query_params   # ✅ 최신 문법
-
+params = st.query_params
 def _qp(k):
     v = params.get(k)
-    if isinstance(v, list):
-        return v[0]
-    return v
+    return v[0] if isinstance(v, list) else v
 
 # 세션 상태 기본값
 for key in ["token", "user_name", "user_email"]:
     if key not in st.session_state:
         st.session_state[key] = None
 
-# ✅ 로그인 콜백에서 받은 값 세션에 저장
+# OAuth 콜백으로 받은 토큰/프로필 저장
 tok = _qp("token")
 if tok:
     st.session_state.token = tok
     st.session_state.user_name = _qp("name") or ""
     st.session_state.user_email = _qp("email") or ""
-
-    # 쿼리 파라미터 초기화 (로그인 후 URL 깔끔하게 유지)
     try:
-        st.query_params.clear()   # ✅ 최신 문법
+        st.query_params.clear()
     except Exception:
         pass
 
+def authed() -> bool:
+    return st.session_state.token is not None
+
 # -----------------------------
-# 로그인 UI
+# 상단 사용자 상태 + Google 로그인
 # -----------------------------
 colA, colB = st.columns(2)
 with colA:
-    if st.session_state.token:
-        st.success(f"✅ 로그인됨: {st.session_state.user_name} ({st.session_state.user_email})")
+    if authed():
+        who = st.session_state.user_name or st.session_state.user_email or "사용자"
+        st.success(f"✅ 로그인됨: {who}")
     else:
         st.info("로그인이 필요합니다.")
 
 with colB:
-    if st.session_state.token:
+    if authed():
         if st.button("로그아웃"):
             for k in ["token", "user_name", "user_email"]:
                 st.session_state[k] = None
@@ -63,10 +63,83 @@ with colB:
 st.divider()
 
 # -----------------------------
-# 광고 히스토리 불러오기
+# 이메일 로그인 / 회원가입 (로컬 계정)
+# -----------------------------
+with st.expander("이메일 로그인 / 회원가입", expanded=not authed()):
+    tab_login, tab_signup = st.tabs(["로그인", "회원가입"])
+
+    with tab_login:
+        login_email = st.text_input("이메일", key="login_email")
+        login_pw = st.text_input("비밀번호", type="password", key="login_pw")
+        if st.button("로그인", use_container_width=True, key="btn_login"):
+            try:
+                r = requests.post(
+                    f"{BACKEND_URL}/auth/login",
+                    json={"email": login_email, "password": login_pw},
+                    timeout=10,
+                )
+                if r.status_code == 200:
+                    token = r.json()["access_token"]
+                    st.session_state.token = token
+                    # 프로필은 /me에서 확인 (email/name이 payload에 있으면 거기서 사용)
+                    me = requests.get(
+                        f"{BACKEND_URL}/me",
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=10,
+                    )
+                    if me.status_code == 200 and isinstance(me.json(), dict):
+                        js = me.json()
+                        st.session_state.user_name = js.get("name") or st.session_state.user_name
+                        st.session_state.user_email = js.get("email") or login_email
+                    else:
+                        st.session_state.user_email = login_email
+                    st.success("로그인 성공!")
+                    st.rerun()
+                else:
+                    st.error(r.json().get("detail", "로그인 실패"))
+            except Exception as e:
+                st.error(f"로그인 오류: {e}")
+
+    with tab_signup:
+        su_name = st.text_input("이름(선택)", key="su_name")
+        su_email = st.text_input("이메일", key="su_email")
+        su_pw = st.text_input("비밀번호(6자 이상)", type="password", key="su_pw")
+        if st.button("회원가입", use_container_width=True, key="btn_signup"):
+            try:
+                r = requests.post(
+                    f"{BACKEND_URL}/auth/signup",
+                    json={"email": su_email, "password": su_pw, "name": su_name or None},
+                    timeout=10,
+                )
+                if r.status_code == 200:
+                    token = r.json()["access_token"]
+                    st.session_state.token = token
+                    me = requests.get(
+                        f"{BACKEND_URL}/me",
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=10,
+                    )
+                    if me.status_code == 200 and isinstance(me.json(), dict):
+                        js = me.json()
+                        st.session_state.user_name = js.get("name") or su_name
+                        st.session_state.user_email = js.get("email") or su_email
+                    else:
+                        st.session_state.user_name = su_name
+                        st.session_state.user_email = su_email
+                    st.success("회원가입 완료! 자동 로그인되었습니다.")
+                    st.rerun()
+                else:
+                    st.error(r.json().get("detail", "회원가입 실패"))
+            except Exception as e:
+                st.error(f"회원가입 오류: {e}")
+
+st.markdown("---")
+
+# -----------------------------
+# 광고 히스토리
 # -----------------------------
 st.header("📜 내 광고 히스토리")
-if not st.session_state.token:
+if not authed():
     st.warning("로그인 후 이용할 수 있습니다.")
     st.stop()
 
@@ -82,16 +155,21 @@ if st.button("히스토리 불러오기"):
         else:
             for ad in ads:
                 with st.container(border=True):
-                    st.write(f"🕒 {ad['created_at']}")
-                    st.write(f"💬 문구: {ad['text']}")
-                    if ad.get("image_url"):
-                        url = f"{BACKEND_URL}{ad['image_url']}"
+                    st.write(f"🕒 {ad.get('created_at')}")
+                    st.write(f"💬 문구: {ad.get('text')}")
+                    img_url = ad.get("image_url")
+                    if img_url:
+                        url = img_url if img_url.startswith("http") else f"{BACKEND_URL}{img_url}"
                         st.image(url, caption="저장된 광고 이미지", use_container_width=True)
-                        st.download_button(
-                            "📥 이미지 다운로드",
-                            data=requests.get(url).content,
-                            file_name=f"poster_{ad['id']}.png",
-                            mime="image/png"
-                        )
+                        try:
+                            data = requests.get(url, timeout=10).content
+                            st.download_button(
+                                "📥 이미지 다운로드",
+                                data=data,
+                                file_name=f"poster_{ad.get('id','unknown')}.png",
+                                mime="image/png",
+                            )
+                        except Exception:
+                            st.warning("이미지 다운로드에 실패했습니다.")
     except Exception as e:
         st.error(f"히스토리 불러오기 실패: {e}")
